@@ -3,21 +3,27 @@ import re
 
 _RUN_RE = re.compile(rb"(.)\1+", re.DOTALL)
 _SINGLE_TABLE = {i: chr(i) + "1" for i in range(256)}
+_COUNT_BYTES = [str(i).encode() for i in range(1, 257)]
 
 
 def encode_hybrid(line):
+    finditer = _RUN_RE.finditer
+    table = _SINGLE_TABLE
+    count_bytes = _COUNT_BYTES
     parts = []
     append = parts.append
     pos = 0
-    for m in _RUN_RE.finditer(line):
+    end = len(line)
+    for m in finditer(line):
         s = m.start()
         if s > pos:
-            append(line[pos:s].decode("latin1").translate(_SINGLE_TABLE).encode("latin1"))
-        append(line[s:s + 1] + str(m.end() - s).encode())
-        pos = m.end()
-    n = len(line)
-    if pos < n:
-        append(line[pos:].decode("latin1").translate(_SINGLE_TABLE).encode("latin1"))
+            append(line[pos:s].decode("latin1").translate(table).encode("latin1"))
+        e = m.end()
+        run = e - s
+        append(line[s:s + 1] + (count_bytes[run - 1] if run <= 256 else str(run).encode()))
+        pos = e
+    if pos < end:
+        append(line[pos:].decode("latin1").translate(table).encode("latin1"))
     return b"".join(parts)
 
 
@@ -27,15 +33,16 @@ def encode_numpy(line, np):
     if n == 0:
         return b""
 
-    idx = np.flatnonzero(a[1:] != a[:-1]) + 1
+    idx = np.flatnonzero(a[1:] != a[:-1])
+    idx += 1
     nruns = idx.size + 1
     starts = np.empty(nruns, dtype=np.int64)
     starts[0] = 0
     starts[1:] = idx
-    ends = np.empty(nruns, dtype=np.int64)
-    ends[:-1] = starts[1:]
-    ends[-1] = n
-    counts = ends - starts
+    counts = np.empty(nruns, dtype=np.int64)
+    if nruns > 1:
+        np.subtract(idx, starts[:-1], out=counts[:-1])
+    counts[-1] = n - starts[-1]
     chars = a[starts]
 
     max_count = int(counts.max())
@@ -53,23 +60,21 @@ def encode_numpy(line, np):
 
     widths = digits + 1
     total = int(widths.sum())
-    out = np.empty(total, dtype=np.uint8)
+    out = np.empty(total + 1, dtype=np.uint8)
     out_starts = np.empty(nruns, dtype=np.int64)
     out_starts[0] = 0
     if nruns > 1:
         np.cumsum(widths[:-1], out=out_starts[1:])
     out[out_starts] = chars
 
-    rem = counts.copy()
+    rem = counts
     off = out_starts + digits
     for _ in range(int(digits.max())):
-        mask = rem > 0
-        r = rem[mask]
-        out[off[mask]] = (r % 10 + 48).astype(np.uint8)
-        rem[mask] = r // 10
-        off[mask] -= 1
+        out[np.where(rem > 0, off, total)] = (rem % 10 + 48).astype(np.uint8)
+        rem = rem // 10
+        off -= 1
 
-    return out.tobytes()
+    return out[:total].tobytes()
 
 
 def encode_line(line, np):
@@ -90,14 +95,13 @@ def main():
             raw = raw[:-1]
         lines.append(raw)
 
-    np = None
-    for line in lines:
-        if len(line) > 3500000:
-            try:
-                import numpy as np  # noqa: F811
-            except Exception:
-                np = None
-            break
+    if max(map(len, lines)) > 3500000:
+        try:
+            import numpy as np
+        except Exception:
+            np = None
+    else:
+        np = None
 
     encoded = [encode_line(line, np) for line in lines]
     payload = b"\n".join(encoded) + b"\n"
